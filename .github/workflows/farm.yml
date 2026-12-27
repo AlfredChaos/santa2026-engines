@@ -14,15 +14,14 @@ on:
         description: base random seed (job i uses seed*1000+i)
         default: 1
 
-concurrency:
-  group: farm-${{ github.event.inputs.seed }}-${{ matrix.slice }}
-  cancel-in-progress: false
-
 permissions: {}
 
 jobs:
   search:
     runs-on: ubuntu-latest
+    concurrency:
+      group: farm-${{ inputs.seed }}-${{ matrix.slice }}
+      cancel-in-progress: false
     timeout-minutes: 200
     strategy:
       fail-fast: false
