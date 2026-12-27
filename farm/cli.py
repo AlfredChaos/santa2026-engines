@@ -5,12 +5,14 @@
 
 Writes out/improvements.jsonl.gz (strictly shorter, referee-validated programs), out/archive.jsonl.gz
 (equal-length distinct programs, useful as later seeds) and out/summary.json.
-Schedule (port of goodpjw2008's schedule17/20):
-  1. fresh pass: puzzles whose public best changed in the last HOT days -> Atakan frontier x3 settings +
-     both WJ diverse strategies at 4k rounds, from the best and from up to 8 near-length alternative programs;
-  2. breadth: every puzzle of this slice, 4k rounds, both WJ strategies (one from an alternative lineage),
-     one Atakan pass;
-  3. deep: 20k rounds on the 10 hottest puzzles, if time remains.
+Schedule (port of goodpjw2008's schedule8/17/20):
+  1. fresh pass: puzzles whose public best changed in the last HOT days -> Atakan closure x3 settings,
+     Atakan frontier x3 settings, the three seeded Wang Jakie strategies at 3000 rounds, from the best and
+     from up to 8 near-length alternative programs;
+  2. breadth: every puzzle of this slice in tiles of 40: both Atakan optimizers, the three seeded strategies
+     at 4k rounds (one run started from an alternative lineage), the unseeded anneal and compact_rotate;
+     every second tile also restarts Atakan frontier from an equal-length archive variant;
+  3. deep: 20k rounds on the 10 hottest puzzles (slice 0 only), if time remains.
 """
 import argparse
 import csv
@@ -24,9 +26,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from farm.common import load_puzzles, load_submission, replay  # noqa: E402
-from farm.engines import Engines, compile_engines, AK_SETTINGS  # noqa: E402
+from farm.engines import Engines, compile_engines, AK_SETTINGS, SEEDED  # noqa: E402
 
 WJ_SEED_SLACK = 3
+FRESH_ROUNDS, BREADTH_ROUNDS, DEEP_ROUNDS = 3000, 4000, 20000
+FRESH_WJ_CAP, TILE, DEEP_N = 30, 40, 10
 
 
 def main():
@@ -57,7 +61,8 @@ def main():
     if len(BEST) != len(P):
         missing = [k for k in P if k not in BEST]
         raise SystemExit("base submission incomplete: %d missing (%s...)" % (len(missing), missing[:3]))
-    log("puzzles %d | base total %d | slice %s | seed %d | %.0f min" % (len(P), sum(map(len, BEST.values())), a.slice, a.seed, a.minutes))
+    log("puzzles %d | base total %d | slice %s | seed %d | %.0f min | workers %d" % (
+        len(P), sum(map(len, BEST.values())), a.slice, a.seed, a.minutes, os.cpu_count()))
     SEEDS = {k: [] for k in P}
     if a.seeds and os.path.exists(a.seeds):
         with gzip.open(a.seeds, "rt", encoding="utf-8") as f:
@@ -66,7 +71,7 @@ def main():
                 if r["k"] in P and len(r["p"]) <= len(BEST[r["k"]]) + 12:
                     SEEDS[r["k"]].append(r["p"])
         log("seeds %d" % sum(map(len, SEEDS.values())))
-    # ---- hot list
+    # ---- hot list: puzzles whose public best moved recently
     today = datetime.date.today()
     hot = []
     if a.cuts and os.path.exists(a.cuts):
@@ -106,6 +111,7 @@ def main():
     eng = E(P, replay, bins, log)
 
     def accept(k, progs, tag):
+        """Count referee-valid outputs: strictly shorter ones are improvements, near-length distinct ones archive."""
         gain = 0
         for prog in progs:
             n = replay(P[k], prog)
@@ -124,9 +130,12 @@ def main():
                     ARCH[k].add(key)
         return gain
 
+    def key(p):
+        return json.dumps(p, separators=(",", ":"))
+
     def alt_seeds(k):
-        bk = json.dumps(BEST[k], separators=(",", ":"))
-        c = [p for p in SEEDS[k] if len(p) <= len(BEST[k]) + WJ_SEED_SLACK and json.dumps(p, separators=(",", ":")) != bk]
+        bk = key(BEST[k])
+        c = [p for p in SEEDS[k] if len(p) <= len(BEST[k]) + WJ_SEED_SLACK and key(p) != bk]
         rnd.shuffle(c)
         return c[:8]
 
@@ -135,62 +144,68 @@ def main():
         if variant and len(tapes) > 1:
             alt = rnd.choice(tapes[1:])
             tapes = [alt] + [t for t in tapes if t is not alt]
-        accept(k, eng.wj(name, k, rounds, rnd.randrange(1, 2**31), tapes, timeout=max(300, rounds // 8)), name)
+        timeout = max(300, rounds // 8)
+        accept(k, eng.wj(name, k, rounds, rnd.randrange(1, 2**31), tapes if name in SEEDED else tapes[:1], timeout), name)
 
-    def ak_job(k, setting):
-        accept(k, eng.ak(k, setting, rnd.randrange(1, 2**31), timeout=600), "ak_frontier")
+    def ak_job(engine, k, from_archive=False):
+        start = None
+        if from_archive and ARCH[k]:
+            start = rnd.choice([json.loads(s) for s in ARCH[k] if len(json.loads(s)) == len(BEST[k])] or [None])
+        accept(k, eng.ak(engine, k, rnd.choice(AK_SETTINGS[engine]), rnd.randrange(1, 2**31), timeout=600, start=start), engine)
 
     def fresh_pass(tag):
         if not hot:
             return
-        R = max(1, min(8, 18 // len(hot)))
-        jobs = [(lambda k=k, s=s: ak_job(k, s)) for s in AK_SETTINGS for _ in range(R) for k in hot]
-        jobs += [(lambda n=n, k=k, r=r: wj_job(n, k, 4000, True)) for n in ("wj_anneal_diverse", "wj_incremental_diverse") for r in range(R) for k in hot]
+        focus, R = hot[:FRESH_WJ_CAP], max(1, min(4, 8 // max(1, len(hot) // 10)))
+        jobs = [(lambda e=e, k=k: ak_job(e, k)) for e in AK_SETTINGS for _ in range(R) for k in hot]
+        jobs += [(lambda n=n, k=k, r=r: wj_job(n, k, FRESH_ROUNDS, r % 2 == 1))
+                 for n in SEEDED for r in range(R) for k in focus]
         eng.run(jobs, DEADLINE)
         log("%s fresh pass %d hot x%d: %s" % (tag, len(hot), R, eng.stats))
 
     rank = {k: i for i, k in enumerate(hot)}
     order = sorted(P, key=lambda k: (rank.get(k, 10**6), abs(len(BEST[k]) - 120)))
+    si = sn = None
     if a.slice != "all":
-        i, n = (int(x) for x in a.slice.split("/"))
-        order = order[i::n]
+        si, sn = (int(x) for x in a.slice.split("/"))
+        order = order[si::sn]
     log("breadth slice: %d puzzles" % len(order))
     fresh_pass("A")
     cycle = 0
     while time.time() < DEADLINE:
-        for i in range(0, len(order), 40):
+        for i in range(0, len(order), TILE):
             if time.time() > DEADLINE:
                 break
-            sl = order[i:i + 40]
-            jobs = [(lambda n=n, k=k: wj_job(n, k, 4000, True)) for n in ("wj_anneal_diverse", "wj_incremental_diverse") for k in sl]
-            jobs += [(lambda k=k: wj_job("wj_anneal_diverse", k, 4000, False)) for k in sl]
-            jobs += [(lambda k=k, s=s: ak_job(k, s)) for j, k in enumerate(sl) for s in (AK_SETTINGS[j % 3],)]
+            sl = order[i:i + TILE]
+            jobs = [(lambda e=e, k=k, fa=(i // TILE) % 2 == 1: ak_job(e, k, fa)) for e in AK_SETTINGS for k in sl]
+            jobs += [(lambda n=n, k=k, r=r: wj_job(n, k, BREADTH_ROUNDS, r % 2 == 0 or n == "wj_anneal_diverse"))
+                     for n in SEEDED for r in range(2) for k in sl]
+            jobs += [(lambda k=k: wj_job("wj_anneal", k, 1500, False)) for k in sl]
+            jobs += [(lambda k=k: wj_job("wj_compact_rotate", k, 600, False)) for k in sl]
             eng.run(jobs, DEADLINE)
-            log("breadth 4k cycle %d %d-%d: %s | improved %d" % (cycle, i, i + len(sl), eng.stats, len(FOUND)))
+            log("breadth tile %d (%d-%d): %s | improved %d" % (cycle * 1000 + i // TILE, i, i + len(sl), eng.stats, len(FOUND)))
             if time.time() > DEADLINE:
                 break
-            if (i // 40) % 4 == 3:
-                fresh_pass("B%d.%d" % (cycle, i))
-        deep = hot[:10]
-        if deep:
-            jobs = [(lambda n=n, k=k: wj_job(n, k, 20000, True)) for n in ("wj_anneal_diverse", "wj_incremental_diverse") for k in deep]
+        if si in (None, 0) and hot:
+            deep = hot[:DEEP_N]
+            jobs = [(lambda n=n, k=k: wj_job(n, k, DEEP_ROUNDS, True)) for n in ("wj_anneal_diverse", "wj_anneal_seeded") for k in deep]
             eng.run(jobs, DEADLINE)
-            log("deep 20k on %d hottest: %s | improved %d" % (len(deep), eng.stats, len(FOUND)))
+            log("deep %dk on %d hottest: %s | improved %d" % (DEEP_ROUNDS // 1000, len(deep), eng.stats, len(FOUND)))
         cycle += 1
-        if eng.stats["skip"] > 0 and cycle >= 1:
+        if eng.stats["skip"] > 0:
             break
-    total = sum(len(FOUND.get(k, BEST[k])) for k in P)
-    summary = dict(seed=a.seed, slice=a.slice, minutes=a.minutes, improved=len(FOUND), gain=sum(len(BEST[k]) - len(FOUND[k]) for k in FOUND),
-                   total=total, stats=eng.stats, archive=sum(len(v) for v in ARCH.values()), elapsed=round(time.time() - T0), log=LOG[-40:])
+    summary = dict(seed=a.seed, slice=a.slice, minutes=a.minutes, improved=len(FOUND),
+                   gain=sum(len(BEST[k]) - len(FOUND[k]) for k in FOUND), total=sum(len(FOUND.get(k, BEST[k])) for k in P),
+                   stats=eng.stats, archive=sum(len(v) for v in ARCH.values()), elapsed=round(time.time() - T0), log=LOG[-40:])
     with gzip.open(os.path.join(a.out, "improvements.jsonl.gz"), "wt", encoding="utf-8") as f:
         for k, p in FOUND.items():
             f.write(json.dumps({"k": k, "len": len(p), "p": p}, separators=(",", ":")) + "\n")
     with gzip.open(os.path.join(a.out, "archive.jsonl.gz"), "wt", encoding="utf-8") as f:
         for k, v in ARCH.items():
-            for key in v:
-                f.write(json.dumps({"k": k, "p": json.loads(key)}, separators=(",", ":")) + "\n")
+            for s in sorted(v):
+                f.write(json.dumps({"k": k, "p": json.loads(s)}, separators=(",", ":")) + "\n")
     json.dump(summary, open(os.path.join(a.out, "summary.json"), "w"), indent=1)
-    log("DONE improved=%d gain=%d total=%d archive=%d" % (summary["improved"], summary["gain"], total, summary["archive"]))
+    log("DONE improved=%d gain=%d total=%d archive=%d" % (summary["improved"], summary["gain"], summary["total"], summary["archive"]))
 
 
 if __name__ == "__main__":
