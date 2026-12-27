@@ -14,6 +14,10 @@ the seed bank and the program-pool history at run time through the Kaggle API, s
 `KAGGLE_API_TOKEN` (contents of your `kaggle.json`, or `username:key`) is required; the account must have
 accepted the competition rules.
 
+Set the secret once (the token never goes through chat):
+
+    gh secret set KAGGLE_API_TOKEN --repo AlfredChaos/santa2026-engines < ~/Downloads/kaggle.json
+
 Run one farm round (N slices, M minutes each):
 
     gh workflow run farm.yml -f slices=10 -f minutes=170 -f seed=1
