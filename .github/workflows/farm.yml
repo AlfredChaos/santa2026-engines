@@ -1,0 +1,69 @@
+name: farm
+
+# Fresh-program re-search farm. Triggered by the owner (Orca automation or `gh workflow run`), one job per slice.
+on:
+  workflow_dispatch:
+    inputs:
+      slices:
+        description: number of parallel slices (each job takes the i-th part of the breadth order)
+        default: 10
+      minutes:
+        description: search budget per job
+        default: 170
+      seed:
+        description: base random seed (job i uses seed*1000+i)
+        default: 1
+
+concurrency:
+  group: farm-${{ github.event.inputs.seed }}-${{ matrix.slice }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        slice: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Early exit when this slice is not part of the run
+        env:
+          N: ${{ inputs.slices }}
+        run: |
+          if [ "$N" -le "${{ matrix.slice }}" ]; then echo "slice ${{ matrix.slice }} not used with N=$N"; mkdir -p out; echo '{"skipped":true}' > out/summary.json; echo "skip=1" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v4
+        if: env.skip != '1'
+      - uses: actions/setup-python@v5
+        if: env.skip != '1'
+        with:
+          python-version: "3.12"
+      - name: Inputs (Kaggle API)
+        if: env.skip != '1'
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: farm/fetch.sh data
+      - name: Search
+        if: env.skip != '1'
+        env:
+          MINUTES: ${{ inputs.minutes }}
+          SEED: ${{ inputs.seed }}
+        run: |
+          g++ --version | head -1; nproc
+          python3 -m farm.cli --puzzles data/puzzles.csv --base data/base/submission.csv --seeds data/base/seeds.jsonl.gz \
+            --cuts data/cuts.csv --lens data/lens_history.csv --minutes "$MINUTES" --seed $((SEED * 1000 + ${{ matrix.slice }})) \
+            --slice "${{ matrix.slice }}/${{ inputs.slices }}" --out out
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: farm-slice-${{ matrix.slice }}
+          path: |
+            out/improvements.jsonl.gz
+            out/archive.jsonl.gz
+            out/summary.json
+          if-no-files-found: warn
+          retention-days: 14
